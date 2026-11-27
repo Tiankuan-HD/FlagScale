@@ -15,6 +15,7 @@ import subprocess
 import sys
 from functools import wraps
 from pathlib import Path
+from megatron.plugin.decorators import overridable
 
 
 def _expand_cpu_list(value):
@@ -25,6 +26,7 @@ def _expand_cpu_list(value):
     return result
 
 
+@overridable
 def _bind_gpu_local_numa():
     """Apply and verify process-local placement; no CUDA APIs or tensor casts."""
     local_rank = int(os.environ['LOCAL_RANK'])
@@ -184,6 +186,9 @@ def _install_hagg_backward_compile():
 
 
 def _configure_runtime():
+    from megatron.plugin_flagscale import register_overrides
+    register_overrides()
+
     # CPU/memory placement must precede Torch and model imports.
     _bind_gpu_local_numa()
     _install_fixed_pp_transport()

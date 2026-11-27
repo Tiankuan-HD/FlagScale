@@ -43,3 +43,8 @@ def register_all_overrides():
         impl="megatron.plugin_flagscale.npu_plugin._compile_dependencies",
         vendor="npu",
     )
+    register(
+        target="__main__._bind_gpu_local_numa",
+        impl="megatron.plugin_flagscale.npu_pre_runtime_plugin._bind_npu_local_numa",
+        vendor="npu",
+    )
