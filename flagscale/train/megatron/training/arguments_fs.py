@@ -265,9 +265,19 @@ class FSTrainArguments:
 
                 accumulated_world_size += temp_world_size
                 current_process_mesh_idx += 1
-        # DeepSeek-V4 Temporary
+        # The NPU batch adapter supplies global packed metadata and contiguous shards.
         if self.args.experimental_attention_variant == "dsv4_hybrid":
-            assert self.args.context_parallel_size == 1, "Context parallelism is not supported with dsv4_hybrid attention variant yet!"
+            if cur_platform.platform_name() == "npu" and self.args.context_parallel_size > 1:
+                if self.args.tensor_model_parallel_size != 1:
+                    raise ValueError("NPU DSv4 CP requires tensor_model_parallel_size=1.")
+                if self.args.micro_batch_size != 1:
+                    raise ValueError("NPU DSv4 CP requires micro_batch_size=1.")
+                if self.args.hybrid_context_parallel:
+                    raise ValueError("NPU DSv4 CP supports static context parallelism only.")
+                if self.args.seq_length <= 0 or self.args.seq_length % (2 * self.args.context_parallel_size):
+                    raise ValueError("NPU DSv4 sequence length must be positive and divisible by 2 * CP size.")
+            else:
+                assert self.args.context_parallel_size == 1, "Context parallelism is not supported with dsv4_hybrid attention variant yet!"
 
     def post_validate_args(self):
         """Post-validate the arguments after Megatron function `validate_args`."""

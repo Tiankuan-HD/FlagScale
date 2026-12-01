@@ -17,8 +17,38 @@ BATCH_KEYS = ["attention_mask", "cu_seqlens", "cu_seqlens_padded", "hybrid_cp_gr
 cur_platform = get_platform()
 
 
+def _uses_dsv4_contiguous_cp(args):
+    return (
+        cur_platform.platform_name() == "npu"
+        and getattr(args, "experimental_attention_variant", None) == "dsv4_hybrid"
+        and args.context_parallel_size > 1
+    )
+
+
+def _prepare_dsv4_cp_batch(batch):
+    """Describe an ordinary LM sample as one global packed sequence before slicing."""
+    tokens = batch["tokens"]
+    if tokens.ndim != 2 or tokens.shape[0] != 1:
+        raise ValueError("DSv4 packed CP requires micro_batch_size=1.")
+    if batch["cu_seqlens"] is None:
+        sequence_length = tokens.shape[1]
+        cu_seqlens = torch.tensor(
+            [[0, sequence_length]], dtype=torch.int32, device=tokens.device
+        )
+        batch["cu_seqlens"] = cu_seqlens
+        batch["cu_seqlens_padded"] = cu_seqlens
+        batch["max_seqlen"] = torch.tensor(
+            [sequence_length], dtype=torch.int32, device=tokens.device
+        )
+
+
 def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dualpipev_stage=None):
     args = get_args()
+    use_contiguous_cp = _uses_dsv4_contiguous_cp(args)
+    if use_contiguous_cp and args.tensor_model_parallel_size != 1:
+        raise ValueError("FlagScale DSv4 packed CP currently requires tensor_model_parallel_size=1.")
+    if use_contiguous_cp and args.hybrid_context_parallel:
+        raise ValueError("FlagScale DSv4 packed CP currently supports static context parallelism only.")
     config = core_transformer_config_from_args(args)
     tp_rank = mpu.get_tensor_model_parallel_rank()
     mtp_on_this_rank = mtp_on_this_rank_func(layout=config.pipeline_model_parallel_layout, mtp_num_layers=config.mtp_num_layers, ignore_virtual=False, vp_stage=vp_stage, ignore_dualpipev=False, dualpipev_stage=dualpipev_stage)
@@ -70,5 +100,15 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
         batch["position_ids"] = None
         batch["attention_mask"] = None
 
-    batch = get_batch_on_this_cp_rank(batch, is_hybrid_cp=args.hybrid_context_parallel, cp_group=get_context_parallel_group(), hybrid_cp_group_func=get_hybrid_data_context_parallel_groups)
+    if use_contiguous_cp:
+        _prepare_dsv4_cp_batch(batch)
+        batch = get_batch_on_this_cp_rank(
+            batch,
+            is_hybrid_cp=args.hybrid_context_parallel,
+            cp_group=get_context_parallel_group(),
+            hybrid_cp_group_func=get_hybrid_data_context_parallel_groups,
+            use_contiguous_cp=True,
+        )
+    else:
+        batch = get_batch_on_this_cp_rank(batch, is_hybrid_cp=args.hybrid_context_parallel, cp_group=get_context_parallel_group(), hybrid_cp_group_func=get_hybrid_data_context_parallel_groups)
     return [batch[key] for key in BATCH_KEYS]
