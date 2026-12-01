@@ -43,7 +43,7 @@ def _bind_npu_local_numa():
         (numa_root / f'node{node}' / 'cpulist').read_text()
     )
 
-   if os.environ.get('DSV4-B', '0') != '1':
+   if os.environ.get('DSV4_B', '0') != '1':
        node_devices = [
            dev for index, dev in enumerate(device_ids)
            if index * len(nodes) // len(device_ids) == node_index
