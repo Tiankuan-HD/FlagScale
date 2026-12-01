@@ -19,7 +19,6 @@ def _bind_npu_local_numa():
     visible = os.environ.get('ASCEND_RT_VISIBLE_DEVICES', '')
     device_id = int(visible.split(',')[local_rank]) if visible else local_rank
 
-    # Ascend: query the complete NPU device mapping.
     query = subprocess.run(
         ['npu-smi', 'info', '-m'],
         capture_output=True,
@@ -34,7 +33,6 @@ def _bind_npu_local_numa():
     device_ids = sorted(devices)
     physical_npu = devices[device_id]
 
-    # Ascend: fixed software NUMA mapping.
     numa_root = Path('/sys/devices/system/node')
     nodes = sorted(_expand_cpu_list((numa_root / 'online').read_text()))
     device_index = device_ids.index(device_id)
@@ -45,34 +43,31 @@ def _bind_npu_local_numa():
         (numa_root / f'node{node}' / 'cpulist').read_text()
     )
 
-    # Ascend: find devices assigned to the same NUMA node.
-    node_devices = [
-        dev for index, dev in enumerate(device_ids)
-        if index * len(nodes) // len(device_ids) == node_index
-    ]
-    slot = node_devices.index(device_id)
+   if os.environ.get('DSV4-B', '0') != '1':
+       node_devices = [
+           dev for index, dev in enumerate(device_ids)
+           if index * len(nodes) // len(device_ids) == node_index
+       ]
+       slot = node_devices.index(device_id)
+   
+       cpu_root = Path('/sys/devices/system/cpu')
+       groups = sorted({
+           tuple(sorted(_expand_cpu_list(
+               (cpu_root / f'cpu{cpu}' / 'topology' / 'thread_siblings_list').read_text()
+           ) & cpus))
+           for cpu in cpus
+       })
+   
+       begin = slot * len(groups) // len(node_devices)
+       end = (slot + 1) * len(groups) // len(node_devices)
+       cpus = {cpu for group in groups[begin:end] for cpu in group} 
 
-    # Ascend: SMT-aware CPU partitioning (strategy D).
-    cpu_root = Path('/sys/devices/system/cpu')
-    groups = sorted({
-        tuple(sorted(_expand_cpu_list(
-            (cpu_root / f'cpu{cpu}' / 'topology' / 'thread_siblings_list').read_text()
-        ) & cpus))
-        for cpu in cpus
-    })
-
-    begin = slot * len(groups) // len(node_devices)
-    end = (slot + 1) * len(groups) // len(node_devices)
-    cpus = {cpu for group in groups[begin:end] for cpu in group}
-
-    # Original CPU affinity binding.
     original_cpus = os.sched_getaffinity(0)
     selected = cpus & original_cpus
     if not selected:
         raise RuntimeError('NPU-local CPUs are outside the worker CPU allowance')
     os.sched_setaffinity(0, selected)
 
-    # Original NUMA memory binding.
     numa = ctypes.CDLL('libnuma.so.1', use_errno=True)
     numa.numa_allocate_nodemask.restype = ctypes.c_void_p
     numa.numa_bitmask_setbit.argtypes = [ctypes.c_void_p, ctypes.c_uint]
@@ -109,6 +104,6 @@ def _bind_npu_local_numa():
         memory_nodes=actual_nodes,
         before_torch_import='torch' not in sys.modules,
     )
-    print('[dsv4-gpu-local-numa] ' + json.dumps(record), flush=True)
+    print('[dsv4-npu-local-numa] ' + json.dumps(record), flush=True)
 
     return record
