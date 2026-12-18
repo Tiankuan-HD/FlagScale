@@ -279,7 +279,9 @@ def get_batch_for_model_with_all_stage_tokens(data_iterator, vp_stage=None, dual
         batch["loss_scale"] = batch["loss_scale"].reshape(1, -1)
     ######### FlagScale End #########
     batch = flatten_batch_for_packed_sequences(batch)
-    if batch["cu_seqlens"] is not None:
+    # All virtual chunks on a physical stage see the same packed microbatch.
+    # Count its unpadded lengths once, before CP slicing, as in train_gpt.py.
+    if batch["cu_seqlens"] is not None and (vp_stage is None or vp_stage == 0):
         update_seqlen_stats_from_cu_seqlens(batch["cu_seqlens"].squeeze(0))
 
     ######### FlagScale Begin #########
