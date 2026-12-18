@@ -133,7 +133,12 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
 
     batch = {}
     if tp_rank == 0:
-        batch = next(data_iterator)
+        if not is_swift_sft and os.environ.get("PACK_MODE") and getattr(args, "sft_online_packing", False):
+            from megatron.training.datasets.packed_sft_cache import timed_next
+
+            batch = timed_next(data_iterator)
+        else:
+            batch = next(data_iterator)
         ######### FlagScale Begin #########
         batch_keys = (*BATCH_KEYS, "loss_scale") if is_swift_sft else BATCH_KEYS
         for key in batch_keys:

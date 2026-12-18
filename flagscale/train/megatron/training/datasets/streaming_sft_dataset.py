@@ -165,6 +165,11 @@ class StreamingPackedSFTDataset(IterableDataset):
                                                            add_generation_prompt=False)
 
     def __iter__(self):
+        mode = os.environ.get("PACK_MODE", "base")
+        if mode in ("cache", "dp", "check", "shape", "all"):
+            from .packed_sft_cache import replay
+
+            return replay(self, mode)
         if self.step_order is None:
             return self._packs(self.consumed_samples)
 

@@ -3,6 +3,7 @@
 """Dataloaders."""
 
 
+import os
 import random
 
 import numpy as np
@@ -112,6 +113,13 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     else:
         extra_kwargs = {}
     ######### FlagScale End #########
+    if (
+        args.num_workers == 1
+        and getattr(args, "sft_online_packing", False)
+        and getattr(args, "sft_data_backend", "megatron") != "swift"
+        and os.environ.get("PACK_MODE") in ("cache", "dp", "check", "shape", "all")
+    ):
+        extra_kwargs["prefetch_factor"] = 32
     return torch.utils.data.DataLoader(
         dataset,
         batch_sampler=batch_sampler,
