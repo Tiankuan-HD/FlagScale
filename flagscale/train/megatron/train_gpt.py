@@ -133,12 +133,7 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
 
     batch = {}
     if tp_rank == 0:
-        if not is_swift_sft and os.environ.get("PACK_MODE") and getattr(args, "sft_online_packing", False):
-            from megatron.training.datasets.packed_sft_cache import timed_next
-
-            batch = timed_next(data_iterator)
-        else:
-            batch = next(data_iterator)
+        batch = next(data_iterator)
         ######### FlagScale Begin #########
         batch_keys = (*BATCH_KEYS, "loss_scale") if is_swift_sft else BATCH_KEYS
         for key in batch_keys:
@@ -151,16 +146,19 @@ def get_batch(data_iterator, vp_stage: int | None = None, dualpipev_stage: int |
 
     seq_length = args.seq_length
     if getattr(args, "sft_online_packing", False) and args.variable_seq_lengths:
-        # The core TP broadcast allocates its receive buffers from seq_length.
-        seq_length = batch["tokens"].shape[1] if tp_rank == 0 else 0
-        if mpu.get_tensor_model_parallel_world_size() > 1:
-            length = torch.tensor(seq_length, dtype=torch.int64, device=cur_platform.device())
-            torch.distributed.broadcast(
-                length,
-                mpu.get_tensor_model_parallel_src_rank(),
-                group=mpu.get_tensor_model_parallel_group(),
-            )
-            seq_length = int(length.item())
+        if is_sft and not is_swift_sft and not is_hybrid_cp:
+            # Core sends the packed width and both prefix-array sizes in one broadcast.
+            seq_length = None
+        else:
+            seq_length = batch["tokens"].shape[1] if tp_rank == 0 else 0
+            if mpu.get_tensor_model_parallel_world_size() > 1:
+                length = torch.tensor(seq_length, dtype=torch.int64, device=cur_platform.device())
+                torch.distributed.broadcast(
+                    length,
+                    mpu.get_tensor_model_parallel_src_rank(),
+                    group=mpu.get_tensor_model_parallel_group(),
+                )
+                seq_length = int(length.item())
 
     ######### FlagScale Begin #########
     if tp_rank == 0 and is_swift_sft:

@@ -1,9 +1,6 @@
 """Precomputed packed SFT steps. All ranks use the same immutable plan."""
 
-import hashlib
 import json
-import os
-import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -15,44 +12,32 @@ def manifest(root):
     return json.loads((Path(root) / "steps.json").read_text())
 
 
-def indices(row, dp, mode):
-    key = "balanced" if mode in ("dp", "check", "all") else "local"
-    return row[key][dp]
-
-
-def replay(ds, mode):
+def replay(ds):
+    """Read the balanced training stream in DataLoader round-robin order."""
     worker = torch.utils.data.get_worker_info()
-    if (
-        (worker and worker.num_workers != 1)
-        or ds.world_size < 1
-        or not ds.step_order
-    ):
-        raise ValueError("Packed replay requires one worker and fixed step ordering")
-    root = Path(os.environ["PACK_DIR"])
+    workers, worker_id = (worker.num_workers, worker.id) if worker else (1, 0)
+    root = Path(ds.pack_dir)
     rows = manifest(root)
     count, costs = ds.step_order
     size = ds.world_size * count
-    if ds.consumed_samples % size:
+    start, offset = divmod(ds.consumed_samples, size)
+    if offset:
         raise ValueError("Packed replay requires a step boundary")
-    for step in range(ds.consumed_samples // size, len(rows)):
+    expected = settings(ds, count, costs)
+    for step in range(start, len(rows)):
         row = rows[step]
-        if row.get("settings") != settings(ds, count, costs):
+        if row.get("settings") != expected:
             raise ValueError("Cache settings do not match this dataset")
+        # Worker zero starts at the first pack after resume, even for uneven steps.
+        first = (worker_id - (step - start) * count) % workers
+        if first >= count:
+            continue
         packs = torch.load(root / f"{step}.pt", map_location="cpu", weights_only=True, mmap=True)
-        for i in indices(row, ds.rank, mode):
+        for i in row["balanced"][ds.rank][first::workers]:
             item = packs[i]
             if item["tokens"].numel() != row["lengths"][i]:
                 raise ValueError(f"Invalid pack size at step {step} id {i}")
             yield item
-
-
-def timed_next(iterator):
-    started = time.perf_counter()
-    batch = next(iterator)
-    elapsed = time.perf_counter() - started
-    if elapsed > 0.05:
-        print(f"[pack-stall] rank={os.environ.get('RANK')} seconds={elapsed:.5f}", flush=True)
-    return batch
 
 
 def settings(ds, count, costs):
@@ -73,7 +58,7 @@ def assign(costs, count):
         d = min((d for d in range(dp) if len(groups[d]) < count), key=loads.__getitem__)
         groups[d].append(i)
         loads[d] += costs[i]
-    for _ in range(32):
+    for _ in range(size):
         a, b = loads.index(max(loads)), loads.index(min(loads))
         gap = loads[a] - loads[b]
         if gap == 0:
@@ -100,10 +85,10 @@ def assign(costs, count):
     return result
 
 
-def build_cache(datasets, directory, num_steps, costs, count=16):
+def build_cache(datasets, directory, num_steps, costs, count):
     """Write an immutable step plan from fresh online SFT dataset shards.
 
-    Pass the shards in DP rank order and use the same three costs as training.
+    Pass the shards in DP rank order and the per-replica microbatch count.
     Set PACK_DIR to this directory after publication of steps.json.
     """
     from .streaming_sft_dataset import order_packed_microbatches
@@ -136,25 +121,10 @@ def build_cache(datasets, directory, num_steps, costs, count=16):
                 + costs[2] * int(b["loss_mask"].sum())
             )
         order = assign(scores, count)
-        if sorted(sum(order, [])) != list(range(size)):
+        if sorted(i for group in order for i in group) != list(range(size)):
             raise ValueError("Invalid permutation")
-        row = dict(
-            settings=meta, lengths=lens,
-            costs=scores,
-            balanced=order,
-            local=[list(range(i, i + count)) for i in range(0, size, count)],
-        )
-        for kind in ("local", "balanced"):
-            totals = [sum(scores[i] for i in g) for g in row[kind]]
-            row[kind + "_gap"] = (
-                round(100 * (max(totals) - min(totals)) / (sum(totals) / len(datasets)), 3)
-                if sum(totals)
-                else 0.0
-            )
-        path = out / f"{k}.pt"
-        torch.save(items, path)
-        row["sha"] = hashlib.sha256(path.read_bytes()).hexdigest()
-        steps.append(row)
+        torch.save(items, out / f"{k}.pt")
+        steps.append(dict(settings=meta, lengths=lens, balanced=order))
 
     temp = out / "steps.json.tmp"
     temp.write_text(json.dumps(steps))

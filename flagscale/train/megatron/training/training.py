@@ -5016,11 +5016,20 @@ def build_train_valid_test_data_iterators(build_train_valid_test_datasets_provid
         costs = getattr(args, "sft_pack_order_costs", None)
         if costs is not None and (not args.sft_online_packing or dl_type == "external"):
             raise ValueError("Step-local pack ordering requires the online packed SFT data loader")
-        if costs is not None and train_dataloader.num_workers == 1 and not args.rampup_batch_size:
-            # A single worker owns the whole DP stream. Order its step before transfer
-            # to the training process, so CPU packing can overlap pipeline execution.
-            train_dataloader.dataset.step_order = (get_num_microbatches(), costs)
-            costs = None
+        pack_dir = os.getenv("PACK_DIR") if getattr(args, "sft_online_packing", False) else None
+        if pack_dir and (costs is None or args.rampup_batch_size):
+            raise ValueError("Packed replay requires a fixed step size and pack order costs")
+        if costs is not None and not args.rampup_batch_size:
+            workers = train_dataloader.num_workers
+            # Only the training loader may replay cached steps. Live ordering needs one worker.
+            if pack_dir or workers == 1:
+                count = get_num_microbatches()
+                train_dataloader.dataset.step_order = (count, costs)
+                train_dataloader.dataset.pack_dir = pack_dir
+                if pack_dir and workers:
+                    # Prefetch one optimizer step across all workers.
+                    train_dataloader.prefetch_factor = (count + workers - 1) // workers
+                costs = None
         # With interleaved worker shards or a changing step size, the merged loader
         # is the first place where exact optimizer-step membership is known.
         train_data_iterator = _get_iterator(dl_type, train_dataloader, costs)

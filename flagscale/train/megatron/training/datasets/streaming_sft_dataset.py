@@ -157,6 +157,7 @@ class StreamingPackedSFTDataset(IterableDataset):
         self.split_range = split
         self.consumed_samples = 0
         self.step_order = None
+        self.pack_dir = None
 
     def _samples(self, shard, shards, epoch):
         for messages in _mixed_rows(self.blend, self.seed + epoch, shard, shards, self.split_range):
@@ -165,11 +166,10 @@ class StreamingPackedSFTDataset(IterableDataset):
                                                            add_generation_prompt=False)
 
     def __iter__(self):
-        mode = os.environ.get("PACK_MODE", "base")
-        if mode in ("cache", "dp", "check", "shape", "all"):
+        if self.pack_dir:
             from .packed_sft_cache import replay
 
-            return replay(self, mode)
+            return replay(self)
         if self.step_order is None:
             return self._packs(self.consumed_samples)
 
