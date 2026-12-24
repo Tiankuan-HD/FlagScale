@@ -50,6 +50,7 @@ class Config:
         self.tp = cfg.get("tensor_model_parallel_size", 1)
         self.pp = cfg.get("pipeline_model_parallel_size", 1)
         self.ep = cfg.get("expert_model_parallel_size", 1)
+        self.etp = cfg.get("expert_tensor_parallel_size")
 
         # Uneven PP: optional per-stage layer counts
         self.decoder_first_pipeline_num_layers = cfg.get("decoder_first_pipeline_num_layers", None)

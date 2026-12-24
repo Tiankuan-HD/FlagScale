@@ -692,6 +692,18 @@ class MoEConverter(BaseConverter):
 
     def run_hf2meg(self, hf_dir, save_dir, ref_dir=None, skip_value=False):
         cfg = self.cfg
+        # Text-only MoE with ETP=1: each rank owns a TP slice and whole local experts.
+        shared_tp_ep = (
+            cfg.etp == 1 and cfg.tp == cfg.ep > 1
+            and not cfg.enable_vision and not cfg.mtp_num_layers
+        )
+        if shared_tp_ep:
+            if cfg.num_experts % cfg.ep:
+                raise ValueError("num_experts must be divisible by EP")
+            for name in ("release", "latest_checkpointed_iteration.txt"):
+                if os.path.lexists(os.path.join(save_dir, name)):
+                    raise FileExistsError(f"Use a fresh --meg-path; checkpoint exists in {save_dir}")
+
         print(f"Loading HF weights from {hf_dir}...")
         hf_sd = load_hf_weights(hf_dir)
         print(f"Loaded {len(hf_sd)} HF parameters")
@@ -710,6 +722,26 @@ class MoEConverter(BaseConverter):
         print(f"Splitting by EP (ranks={cfg.ep}) and TP (ranks={cfg.tp})...")
         shards_dict = {}
         for pp_rank in range(cfg.pp):
+            if shared_tp_ep:
+                stage = pp_stages[pp_rank]
+                if pp_rank and cfg.untie:
+                    stage.pop("language_model.embedding.word_embeddings.weight", None)
+                experts = {k: v for k, v in stage.items() if ".mlp.experts." in k}
+                ep_shards = split_ep_experts(experts, cfg)
+                tp_shards = self._split_tp({k: v for k, v in stage.items() if k not in experts})
+                expected = 2 * cfg.pp_layer_counts[pp_rank] * (cfg.num_experts // cfg.ep)
+                for rank in range(cfg.tp):
+                    if len(ep_shards[rank]) != expected:
+                        raise ValueError(f"Incomplete expert weights for PP={pp_rank}, EP={rank}")
+                    # Clone TP views so torch.save does not serialize their full backing storage.
+                    shard = {
+                        k: v.clone(memory_format=torch.contiguous_format)
+                        for k, v in tp_shards[rank].items()
+                    }
+                    shard.update(ep_shards[rank])
+                    shards_dict[(pp_rank, rank, rank)] = self._add_extra_states(shard)
+                continue
+
             ep_shards = split_ep_experts(pp_stages[pp_rank], cfg)
             for ep_rank in range(cfg.ep):
                 tp_shards = self._split_tp(ep_shards[ep_rank])
